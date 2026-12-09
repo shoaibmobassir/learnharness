@@ -5,12 +5,15 @@
  * The pdfjs layer itself is covered by pdf-ops.test.ts against the fixture.
  */
 import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 import { createFauxCore, fauxAssistantMessage, fauxText, fauxToolCall, type FauxResponseStep } from "@earendil-works/pi-ai";
 import type { PiEngine } from "../src/agent/models.ts";
 import { runPdfReaderAgent } from "../src/agent/subagents/pdf-reader.ts";
-import type { HeadlessApi } from "../src/agent/subagents/headless.ts";
+import type { HeadlessApi, RenderPdfOptions } from "../src/agent/subagents/headless.ts";
+import type { ModelImageResizeOptions } from "../src/agent/image-processing/index.ts";
 
 const FIXTURE = path.join(import.meta.dirname, "fixtures", "sample-3page.pdf");
 
@@ -28,10 +31,12 @@ const PNG_1PX = Buffer.from([
 	0x42, 0x60, 0x82,
 ]);
 
-function fakeHeadless(rendered: { pages: number[] } = { pages: [] }): HeadlessApi & { calls: string[] } {
+function fakeHeadless(rendered: { pages: number[] } = { pages: [] }): HeadlessApi & { calls: string[]; paths: string[] } {
 	const calls: string[] = [];
+	const paths: string[] = [];
 	return {
 		calls,
+		paths,
 		available: () => true,
 		unavailableReason: () => null,
 		runDemo: async () => {
@@ -40,7 +45,8 @@ function fakeHeadless(rendered: { pages: number[] } = { pages: [] }): HeadlessAp
 		renderSvg: async () => {
 			throw new Error("unused");
 		},
-		renderPdfPages: async (_pdfPath, pages) => {
+		renderPdfPages: async (pdfPath, pages) => {
+			paths.push(pdfPath);
 			calls.push(`render:${pages.join(",")}`);
 			rendered.pages.push(...pages);
 			return pages.map((page) => ({ page, png: PNG_1PX }));
@@ -48,7 +54,97 @@ function fakeHeadless(rendered: { pages: number[] } = { pages: [] }): HeadlessAp
 	};
 }
 
+describe("pdf-reader source paths", () => {
+	let home: string;
+	const relativePath = path.join("Course notes", "sample document.pdf");
+	const originalHome = process.env.HOME;
+	const originalUserProfile = process.env.USERPROFILE;
+
+	before(() => {
+		home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "lh-pdf-home-")));
+		const target = path.join(home, relativePath);
+		fs.mkdirSync(path.dirname(target), { recursive: true });
+		fs.copyFileSync(FIXTURE, target);
+		process.env.HOME = home;
+		process.env.USERPROFILE = home;
+	});
+
+	after(() => {
+		if (originalHome === undefined) delete process.env.HOME;
+		else process.env.HOME = originalHome;
+		if (originalUserProfile === undefined) delete process.env.USERPROFILE;
+		else process.env.USERPROFILE = originalUserProfile;
+		fs.rmSync(home, { recursive: true, force: true });
+	});
+
+	for (const kind of ["absolute", "home-relative", "tilde"] as const) {
+		it(`${kind} path reaches text tools and rendering as the same absolute path`, async () => {
+			const absolutePath = path.join(home, relativePath);
+			const inputPath = { absolute: absolutePath, "home-relative": relativePath, tilde: `~/${relativePath}` }[kind];
+			assert.equal(os.homedir(), home);
+			assert.notEqual(path.resolve(relativePath), absolutePath, "cwd is not the learner's home");
+			const headless = fakeHeadless();
+			const engine = fauxEngine([
+				fauxAssistantMessage([fauxToolCall("pdf_info", {}, { id: "i1" })], { stopReason: "toolUse" }),
+				fauxAssistantMessage([fauxToolCall("pdf_search", { query: "integral", literal: true }, { id: "s1" })], { stopReason: "toolUse" }),
+				fauxAssistantMessage([fauxToolCall("pdf_extract", { pages: "2" }, { id: "e1" })], { stopReason: "toolUse" }),
+				fauxAssistantMessage([fauxToolCall("pdf_render", { pages: "3" }, { id: "r1" })], { stopReason: "toolUse" }),
+				fauxAssistantMessage([fauxText("Read the requested document (p. 1, p. 2, p. 3).")]),
+			]);
+			let lastContext = "";
+			const stream = engine.streamFn;
+			engine.streamFn = (...args) => {
+				lastContext = JSON.stringify(args[1]);
+				return stream(...args);
+			};
+			const result = await runPdfReaderAgent(
+				{ path: inputPath, question: "Read the document" },
+				{ engine, headless },
+			);
+			assert.equal(result.path, absolutePath);
+			assert.match(result.brief, /^Read the requested document/);
+			assert.match(lastContext, /Pages: 3/, "metadata opened the home-anchored PDF");
+			assert.deepEqual(result.pagesRead, [2, 3]);
+			assert.deepEqual(result.pagesConsulted, [1, 2, 3], "search and extraction opened the home-anchored PDF");
+			assert.deepEqual(headless.paths, [absolutePath]);
+		});
+	}
+
+	it("a missing home-relative source fails before any model call", async () => {
+		let modelCalls = 0;
+		const engine = fauxEngine([]);
+		engine.streamFn = () => {
+			modelCalls++;
+			throw new Error("the model must not be called");
+		};
+		const missing = path.join("Course notes", "missing.pdf");
+		const result = await runPdfReaderAgent({ path: missing, question: "anything" }, { engine });
+		assert.equal(result.path, path.join(home, missing));
+		assert.match(result.brief, /^PDF failed:.*ENOENT/);
+		assert.equal(modelCalls, 0);
+		assert.deepEqual(result.pagesRead, []);
+		assert.deepEqual(result.pagesConsulted, []);
+	});
+});
+
 describe("pdf-reader loop (faux engine)", () => {
+	it("continues past fourteen tool turns to the natural final brief", async () => {
+		const engine = fauxEngine([
+			fauxAssistantMessage([fauxToolCall("pdf_extract", { pages: "1" }, { id: "read" })], { stopReason: "toolUse" }),
+			...Array.from({ length: 14 }, (_, index) => fauxAssistantMessage([
+				fauxText(`Progress ${index}, not the final brief.`),
+				fauxToolCall("pdf_info", {}, { id: `info_${index}` }),
+			], { stopReason: "toolUse" })),
+			fauxAssistantMessage("Final brief from page 1 (p. 1)."),
+		]);
+		let calls = 0;
+		const result = await runPdfReaderAgent({ path: FIXTURE, question: "Read page one" }, { engine, onUsage: () => calls++ });
+		assert.equal(result.brief, "Final brief from page 1 (p. 1).");
+		assert.equal(calls, 16);
+		assert.deepEqual(result.pagesRead, [1]);
+		assert.deepEqual(result.pagesConsulted, [1]);
+	});
+
 	it("triage → extract → final brief: pagesConsulted tracks the extract", async () => {
 		const engine = fauxEngine([
 			fauxAssistantMessage([fauxToolCall("pdf_info", {}, { id: "i1" })], { stopReason: "toolUse" }),
@@ -109,6 +205,31 @@ describe("pdf-reader loop (faux engine)", () => {
 		assert.deepEqual(result.pagesConsulted, [2, 3]);
 		assert.deepEqual(headless.calls, ["render:2,3"]);
 	});
+
+	for (const { name, resize, expectedFit } of [
+		{ name: "without model resize limits", resize: undefined, expectedFit: 2000 },
+		{ name: "with smaller model resize limits", resize: { maxWidth: 1568, maxHeight: 1200 }, expectedFit: 1568 },
+		{ name: "with larger model resize limits", resize: { maxWidth: 4096, maxHeight: 3000 }, expectedFit: 2048 },
+	] satisfies { name: string; resize?: ModelImageResizeOptions; expectedFit: number }[]) {
+		it(`caps the PDF render before image processing ${name}`, async () => {
+			const headless = fakeHeadless();
+			const options: (RenderPdfOptions | undefined)[] = [];
+			const render = headless.renderPdfPages;
+			headless.renderPdfPages = (file, pages, opts) => {
+				options.push(opts);
+				return render(file, pages, opts);
+			};
+			const engine = fauxEngine([
+				fauxAssistantMessage([fauxToolCall("pdf_render", { pages: "1", dpi: 200 }, { id: "r1" })], { stopReason: "toolUse" }),
+				fauxAssistantMessage([fauxText("Page 1 read visually (p. 1).")]),
+			]);
+			engine.model = { ...engine.model, inputLimits: resize ? { images: { resize } } : undefined };
+			const result = await runPdfReaderAgent({ path: FIXTURE, question: "Read page 1" }, { engine, headless });
+			assert.deepEqual(result.pagesRead, [1]);
+			assert.deepEqual(headless.calls, ["render:1"]);
+			assert.deepEqual(options, [{ dpi: 200, fitLongSide: expectedFit }]);
+		});
+	}
 
 	it("no Chrome: render calls degrade to an error note, text tools still work", async () => {
 		const engine = fauxEngine([

@@ -16,11 +16,14 @@ const SCOPES = ["openid", "profile", "email", "offline_access", "resource.invoke
 const REVOCATION_WARNING = "Account disconnected locally. Remote revocation could not be confirmed.";
 const random = () => crypto.randomBytes(32).toString("base64url");
 const fail = (code) => Object.assign(new Error(code), { code });
+const TRANSIENT_TRANSPORT_CODES = new Set([
+	"ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "ECONNREFUSED", "EPIPE",
+	"ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_SOCKET",
+]);
 const publicError = (err) => ({
 	cancelled: "ChatGPT sign-in cancelled.",
 	timeout: "ChatGPT sign-in timed out. Try again.",
-	secure_storage: "Secure credential storage is unavailable. ChatGPT sign-in requires the desktop app and an OS secure-storage backend.",
-	storage: "ChatGPT credentials could not be saved securely. Reconnect before making requests.",
+	storage: "ChatGPT credentials could not be read or saved. Check local file access, then reconnect before making requests.",
 	identity: "ChatGPT sign-in could not be verified. Select the intended saved account and try again.",
 	scope: "ChatGPT plan permission is missing. Reconnect and authorize ChatGPT plan use.",
 	disconnected: "This ChatGPT connection is disconnected. Reconnect in Providers.",
@@ -34,7 +37,7 @@ const publicError = (err) => ({
 
 const nonempty = (v) => typeof v === "string" && v.length > 0 && !/[\x00-\x20\x7f]/.test(v);
 const planScopes = (tokens) => !!tokens?.accessToken && SCOPES.every((scope) => tokens.scopes.includes(scope));
-/** Reject the entire encrypted record. Encryption is not schema validation. */
+/** Reject the entire credential record when its schema is invalid. */
 function validateState(state) {
 	if (!state || state.version !== 1 || !nonempty(state.hostId) || !Array.isArray(state.registrations) || !(state.activeId === null || nonempty(state.activeId))) throw fail("storage");
 	if (Object.hasOwn(state, "allowBackgroundUse") && typeof state.allowBackgroundUse !== "boolean") throw fail("storage");
@@ -51,35 +54,25 @@ function validateState(state) {
 	return state;
 }
 
-/** Encrypted envelope only, outside learning data. No plaintext fallback. */
-function encryptedStore(file, safeStorage) {
-	function secure() {
-		if (!safeStorage.isEncryptionAvailable() || safeStorage.getSelectedStorageBackend?.() === "basic_text") throw fail("secure_storage");
-	}
+/** Private, unencrypted JSON outside learning data. No OS credential-store access. */
+function fileStore(file) {
 	return {
-		secure,
 		async read() {
-			secure();
 			try {
-				const envelope = JSON.parse(await fs.readFile(file, "utf8"));
-				if (envelope.version !== 1 || typeof envelope.encrypted !== "string" || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(envelope.encrypted) || !envelope.encrypted) throw fail("storage");
-				const state = JSON.parse(safeStorage.decryptString(Buffer.from(envelope.encrypted, "base64")));
-				return validateState(state);
+				return validateState(JSON.parse(await fs.readFile(file, "utf8")));
 			} catch (err) {
 				if (err.code === "ENOENT") return null;
 				throw fail("storage");
 			}
 		},
 		async write(state) {
-			secure();
 			validateState(state);
 			const temp = `${file}.${crypto.randomUUID()}.tmp`;
 			let handle;
 			try {
-				const encrypted = safeStorage.encryptString(JSON.stringify(state)).toString("base64");
 				await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
 				handle = await fs.open(temp, "wx", 0o600);
-				await handle.writeFile(JSON.stringify({ version: 1, encrypted }));
+				await handle.writeFile(`${JSON.stringify(state)}\n`);
 				await handle.sync();
 				await handle.close();
 				handle = null;
@@ -115,7 +108,6 @@ function createChatGPT({ store, openExternal, fetch: request = globalThis.fetch,
 	let authorityRevision = 0;
 	let catalogSequence = 0;
 	let storageDenied = false;
-	let secureAvailable = true;
 	const stamp = () => ({ epoch, authorityRevision, revision });
 	let backgroundIntent;
 	let pending;
@@ -145,7 +137,10 @@ function createChatGPT({ store, openExternal, fetch: request = globalThis.fetch,
 		return groups;
 	}
 	const backgroundAllowed = () => state?.allowBackgroundUse !== false && backgroundIntent?.enabled !== false;
-	const notify = (invalidate = "none") => { revision++; onChange({ channel: "lh:chatgpt", kind: "state", stamp: stamp(), status: snapshot(), invalidate }); };
+	const notify = (invalidate = "none", notifyCatalogReaders = true) => {
+		revision++;
+		onChange({ channel: "lh:chatgpt", kind: "state", stamp: stamp(), status: snapshot(), invalidate, notifyCatalogReaders });
+	};
 	function stop(backgroundOnly = false) {
 		if (backgroundOnly) {
 			backgroundAbort.abort();
@@ -174,17 +169,13 @@ function createChatGPT({ store, openExternal, fetch: request = globalThis.fetch,
 				state = first;
 			}
 		})();
-		try { await init; checkSecure(); } catch (err) { denyStorage(err); throw err; }
+		try { await init; } catch (err) { denyStorage(err); throw err; }
 	}
 	function denyStorage(err) {
-		secureAvailable = false;
 		if (!storageDenied) { storageDenied = true; lastError = publicError(err); stop(); }
 	}
-	function checkSecure() {
-		try { store.secure(); secureAvailable = true; } catch (err) { denyStorage(err); throw err; }
-	}
 	async function save(next) {
-		try { checkSecure(); validateState(next); await store.write(next); checkSecure(); } catch (err) {
+		try { validateState(next); await store.write(next); } catch (err) {
 			// A rotated token may already have invalidated its predecessor. Fail closed.
 			denyStorage(err);
 			lastError = publicError(err);
@@ -195,7 +186,7 @@ function createChatGPT({ store, openExternal, fetch: request = globalThis.fetch,
 	}
 	function snapshot() {
 		return {
-			available: !!state && secureAvailable && !closed && !paused,
+			available: !!state && !closed && !paused,
 			pending: !!pending,
 			allowBackgroundUse: backgroundAllowed(),
 			activeId: state?.activeId ?? null,
@@ -210,6 +201,9 @@ function createChatGPT({ store, openExternal, fetch: request = globalThis.fetch,
 					registration: r.clientId,
 					connected: !storageDenied && !closed && !paused && !suspended && !r.reconnectRequired && planScopes(r.tokens),
 					planEnabled: !storageDenied && !r.reconnectRequired && planScopes(r.tokens),
+					// Recovery is authorization-only, not a response to storage failure
+					// or temporary transport suspension. Never infer it from error copy.
+					canSignInAgain: !storageDenied && !closed && !paused && (r.reconnectRequired === true || !planScopes(r.tokens)),
 				};
 			}),
 			error: lastError,
@@ -226,10 +220,17 @@ function createChatGPT({ store, openExternal, fetch: request = globalThis.fetch,
 			if (!response.ok) {
 				const body = await response.json().catch(() => ({}));
 				const oauthCode = typeof body.error === "string" ? body.error : body.error?.code;
-				throw Object.assign(fail(oauthCode === "invalid_grant" || response.status === 401 || response.status === 403 ? "expired" : "network"), { oauthCode });
+				throw Object.assign(fail(oauthCode === "invalid_grant" || response.status === 401 || response.status === 403 ? "expired" : "network"), { oauthCode, retryable: response.status >= 500 });
 			}
 			return await response.json();
-		} catch (err) { throw err.code ? err : fail("network"); }
+		} catch (err) {
+			if (err?.code) {
+				if (!options.signal?.aborted && TRANSIENT_TRANSPORT_CODES.has(err.code)) err.retryable = true;
+				throw err;
+			}
+			const transportFailure = err instanceof TypeError && (!err.cause?.code || TRANSIENT_TRANSPORT_CODES.has(err.cause.code));
+			throw Object.assign(fail("network"), { retryable: !options.signal?.aborted && transportFailure });
+		}
 	}
 	async function identity(idToken, clientId, nonce, expectedSubject) {
 		try {
@@ -331,7 +332,7 @@ function createChatGPT({ store, openExternal, fetch: request = globalThis.fetch,
 						next.registrations = next.registrations.filter((r) => r.id !== record.id).concat(record);
 						next.activeId = record.id;
 						const previous = structuredClone(state);
-						await save(next); // Active identity changes only AFTER validation and durable encrypted persistence.
+						await save(next); // Active identity changes only AFTER validation and durable persistence.
 						if (closed || abort.signal.aborted || epoch !== attemptEpoch) {
 							await save(previous);
 							throw fail("cancelled");
@@ -365,7 +366,6 @@ function createChatGPT({ store, openExternal, fetch: request = globalThis.fetch,
 	function cancelLogin() { pending?.cancel(); return snapshot(); }
 
 	function authorized(background, expected, capturedEpoch) {
-		checkSecure();
 		const account = active();
 		if (!account || (capturedEpoch !== undefined && capturedEpoch !== epoch)) throw fail("disconnected");
 		if (!planScopes(account.tokens)) throw fail("scope");
@@ -427,14 +427,27 @@ function createChatGPT({ store, openExternal, fetch: request = globalThis.fetch,
 		return credential(background, expected);
 	}
 	const modelValue = () => ({ ...stamp(), status: snapshot(), accountId: active()?.id ?? null, models: catalog });
-	async function models() {
+	async function models(notifyCatalogReaders = true) {
 		const sequence = ++catalogSequence;
 		try {
 			await ready();
 			if (!active()) return modelValue();
 			// Discovery is identity/scope authorization, not an invented model lease.
 			const token = await credential(false);
-			const body = await json(`${RESOURCE}/models`, { headers: { Authorization: `Bearer ${token.accessToken}` }, signal: AbortSignal.any([transportAbort.signal, AbortSignal.timeout(15000)]) });
+			const discover = () => json(`${RESOURCE}/models`, { headers: { Authorization: `Bearer ${token.accessToken}` }, signal: AbortSignal.any([transportAbort.signal, AbortSignal.timeout(15000)]) });
+			let body;
+			try {
+				body = await discover();
+			} catch (err) {
+				// Retry a transient outage once so it does not empty the catalog and
+				// strand the selected model. Never retry entitlement, rate-limit, or
+				// authority failures.
+				if (!err.retryable) throw err;
+				await new Promise((resolve) => setTimeout(resolve, 150));
+				authorized(false, undefined, token.epoch);
+				if (sequence !== catalogSequence || active()?.id !== token.accountId) throw fail("catalog");
+				body = await discover();
+			}
 			authorized(false, undefined, token.epoch);
 			if (sequence !== catalogSequence || active()?.id !== token.accountId || !Array.isArray(body.models)) throw fail("catalog");
 			const visible = body.models.filter((m) => m && m.visibility === "list" && nonempty(m.slug) && typeof m.display_name === "string").map((m) => ({ id: m.slug, name: m.display_name }));
@@ -442,12 +455,13 @@ function createChatGPT({ store, openExternal, fetch: request = globalThis.fetch,
 			catalog = visible;
 			if (changed) authorityRevision++;
 			const hadError = catalogError !== null; catalogError = null;
-			if (changed || hadError) notify();
+			if (changed || hadError) notify("none", notifyCatalogReaders);
 			return modelValue();
 		} catch {
 			if (sequence === catalogSequence) {
 				if (catalog.length) { catalog = []; authorityRevision++; }
-				catalogError = publicError(fail("catalog")); notify();
+				catalogError = publicError(fail("catalog"));
+				notify("none", notifyCatalogReaders);
 			}
 			return modelValue();
 		}
@@ -553,4 +567,4 @@ function createChatGPT({ store, openExternal, fetch: request = globalThis.fetch,
 	return { status, login, cancelLogin, lease, models, select, consent, disconnect, logout, close, pause, resume, stamp };
 }
 
-module.exports = { createChatGPT, encryptedStore, publicError, allowedAuthEndpoint, SCOPES, validateState };
+module.exports = { createChatGPT, fileStore, publicError, allowedAuthEndpoint, SCOPES, validateState };
